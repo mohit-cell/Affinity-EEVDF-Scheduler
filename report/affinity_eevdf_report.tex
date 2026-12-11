@@ -1,0 +1,128 @@
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix2019_v3}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{enumitem}
+
+\newcommand{\schedext}{\texttt{sched\_ext}}
+\newcommand{\affsched}{\texttt{affinity\_eevdf}}
+
+\begin{document}
+\date{}
+\title{Affinity-Aware EEVDF-Inspired CPU Scheduling with Linux \schedext}
+\author{\rm Mohit\\CSE 506: Operating Systems, Stony Brook University}
+\maketitle
+
+\begin{abstract}
+Modern CPU schedulers must balance cache locality against load balance. Keeping a runnable task on its previous CPU can preserve useful cache state, but excessive stickiness can strand capacity on a busy CPU. This project implements \affsched, an eBPF scheduler for Linux \schedext{} that combines an EEVDF-inspired virtual-deadline queue with soft CPU affinity. Each task is placed on an allowed CPU using runnable-queue load, current occupancy, and a configurable migration penalty; dispatch then selects an eligible task with the earliest virtual deadline. We compare the scheduler with normal Linux scheduling and with the same custom scheduler after removing the affinity penalty. Experiments use CPU-bound, sleeping, mixed, and memory-touching processes on 1-, 2-, and 4-vCPU ARM64 Ubuntu VMs. Across 540 full-matrix trials, affinity consistently reduced worker migrations relative to load-only placement while remaining close to baseline throughput. The results show a workload-dependent trade-off rather than a universal winner: load balance is valuable for continuously runnable work, while affinity is useful when avoiding movement matters.
+\end{abstract}
+
+\section{Introduction}
+CPU placement is a central scheduling decision. A task that returns to its previous CPU may find warm private caches and avoid migration overhead, while a task moved to a less-loaded CPU may obtain service sooner. The best choice depends on runnable pressure, task behavior, and the cost of losing locality. This trade-off is especially visible when CPU-bound, sleeping, and memory-touching tasks coexist.
+
+This project asks whether a small, explicit affinity term can improve an EEVDF-inspired \schedext{} scheduler without turning affinity into a hard restriction. The scheduler uses one virtual-time dispatch queue per online CPU. At enqueue time, it chooses a legal CPU using queue length and a penalty for leaving the task's previous CPU. At dispatch time, it computes a weighted virtual-time average and selects an eligible task with the earliest virtual deadline. The policy is intentionally described as EEVDF-inspired rather than a replacement for all details of Linux EEVDF.
+
+The contributions are: (1) a working eBPF \schedext{} implementation with bounded virtual-time accounting; (2) a reproducible benchmark harness with worker-scoped migration, latency, fairness, and throughput metrics; (3) matched comparisons among Linux, load-only, and affinity policies; and (4) a topology study using 1, 2, and 4 vCPUs, as suggested by the project feedback.
+
+\section{Background}
+Linux \schedext{} allows a BPF struct-operations scheduler to provide task selection, enqueue, dispatch, running, and stopping callbacks while the kernel retains task lifetime and safety checks~\cite{schedext}. EEVDF schedules eligible tasks according to virtual deadlines derived from virtual runtime and a service request~\cite{eevdf}. The key idea used here is that a task should not repeatedly run ahead of the virtual-time average, while an eligible task with the earliest deadline should receive the next dispatch opportunity.
+
+Affinity is a preference, not necessarily a hard mask. The legal candidate set is the intersection of online CPUs and the task's kernel affinity mask. A hard affinity mask is enforced by the kernel; the policy's previous-CPU preference is soft and may be overridden when queue pressure justifies movement. This distinction is important: selecting a CPU does not guarantee that the task will start there, so the running callback records the actual CPU.
+
+\section{Design and Implementation}
+\subsection{Placement and virtual deadlines}
+Each task has BPF task storage containing virtual runtime, weight, previous CPU, pending CPU hint, domain clock, and sleeping state. For every legal candidate CPU $c$, placement cost is approximately
+\[
+  C(c) = Q(c) + B(c) + P \cdot [c \ne c_{prev}],
+\]
+where $Q(c)$ is the number of queued tasks, $B(c)$ records whether the CPU is busy, and $P$ is the affinity penalty. The load-only experiment sets $P=0$; the affinity experiment uses $P=1$. Ties rotate from a task-specific starting CPU to avoid a fixed CPU-number bias.
+
+The enqueue callback inserts a task into the selected CPU's virtual-time dispatch queue. Its deadline is the task's translated virtual runtime plus a weighted service request. When a task changes domains, its virtual time is translated from the old CPU clock to the new clock. Sleeping credit and clock offsets are bounded to prevent a wakeup or migration from creating an unbounded priority jump.
+
+\subsection{Dispatch and lifecycle accounting}
+The dispatch callback scans the local queue, computes a weighted virtual-time average, rejects tasks that are ahead of the eligibility boundary, and moves the first eligible earliest-deadline task to the local dispatch queue. If no task can be moved, the scheduler keeps an eligible previous task, performs a safe local fallback, or pulls an allowed task from another CPU queue when an idle CPU would otherwise remain unused. Running and stopping callbacks charge virtual service from the kernel's measured execution time and record migrations. This design exposes both policy decisions and observed behavior.
+
+The userspace loader detects the online topology, sets the affinity penalty, attaches the struct-ops scheduler, and prints per-CPU dispatch, eligibility, fallback, migration, and idle-pull counters. The scheduler is fail-safe: if the kernel detaches it, normal scheduling resumes.
+
+\section{Evaluation}
+\subsection{Methodology}
+All experiments ran on Ubuntu 26.04.1 LTS ARM64, kernel 7.0.0-48-generic, inside the UTM VM. We evaluated 1, 2, and 4 online vCPUs. A worker is a separate native C process controlled by a common monotonic-clock barrier. CPU workers execute integer arithmetic; sleeping workers compute and then wait for their next period; mixed workloads combine both classes; memory workers also touch a private buffer. A software work unit is one benchmark-defined loop iteration, not a hardware instruction.
+
+The full matrix used worker counts equal to $\{1,2,4\}\times$ vCPUs, five repetitions, a 0.5 s warm-up, and a 3 s measurement interval. Each case ran under three policies: Linux baseline, load-only ($P=0$), and affinity ($P=1$). This produced 180 rows per topology, or 540 full-matrix rows. Separate pinned tests produced 135 rows per topology and verified that each worker's observed CPU set matched its hard mask. A weighted one-vCPU test used four CPU workers with $\texttt{nice\_step}=5$.
+
+We record aggregate software throughput, worker CPU utilization, context switches, worker-process migrations from \texttt{/proc/self/sched}, wakeup and runnable-to-running latency from tracefs, Jain fairness for equal CPU workers, observed CPU coverage, mean queue spread, and scheduler counters. Migrations are worker events, not system-wide perf events; one worker may contribute multiple events.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{throughput_scaling.png}
+\caption{Mean throughput across all worker ratios and repetitions. The work-unit counter is workload-defined software progress. Policies should be compared within a workload and topology, not across different workload types.}
+\label{fig:throughput}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Mean throughput in millions of work units per second across ratios and repetitions.}
+\label{tab:throughput}
+\small
+\begin{tabular}{llrrr|llrrr}
+\toprule
+Workload & vCPU & Linux & Load & Affinity & Workload & vCPU & Linux & Load & Affinity\\
+\midrule
+CPU & 1 & 639.0 & 636.4 & 640.0 & Sleep & 1 & 19.0 & 19.1 & 19.1\\
+CPU & 2 & 1281.3 & 1283.8 & 1276.6 & Sleep & 2 & 38.2 & 38.1 & 38.1\\
+CPU & 4 & 2520.0 & 2546.9 & 2580.2 & Sleep & 4 & 76.2 & 76.0 & 76.1\\
+Memory & 1 & 570.7 & 571.2 & 572.3 & Mixed & 1 & 632.3 & 637.8 & 639.4\\
+Memory & 2 & 861.1 & 850.4 & 837.8 & Mixed & 2 & 1047.0 & 1059.6 & 1064.2\\
+Memory & 4 & 1166.7 & 1197.9 & 1174.4 & Mixed & 4 & 2155.3 & 2141.0 & 2152.4\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Throughput and scaling}
+Figure~\ref{fig:throughput} and Table~\ref{tab:throughput} show that no policy dominates every workload. On one vCPU, migration is impossible and all policies are close, which makes this topology a useful isolation baseline for virtual-deadline behavior. At four vCPUs, affinity reaches 2.58 billion CPU work units/s, slightly above Linux and load-only. Load-only is best for the four-vCPU memory workload, while affinity is close behind. For sleeping workers, throughput differences are small because the workload intentionally blocks.
+
+The mixed workload demonstrates why aggregate throughput needs latency and migration context. At two vCPUs, affinity is highest at 1.064 billion units/s, but its runnable p99 latency is about 4.0 ms, much higher than Linux's 1.36 ms. At four vCPUs, Linux has the lowest mixed-workload wakeup and runnable latency, while affinity remains close to Linux throughput and moves far fewer workers than load-only.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{migration_tradeoff.png}
+\caption{Mixed-workload worker migrations per second. Affinity reduces movement relative to load-only placement while retaining enough flexibility to use multiple CPUs.}
+\label{fig:migrations}
+\end{figure}
+
+\subsection{Affinity and latency}
+Figure~\ref{fig:migrations} summarizes the clearest policy effect. On two vCPUs, mixed-workload migrations average 0.5/s for Linux, 112.0/s for load-only, and 11.5/s for affinity. On four vCPUs, the corresponding values are 3.6/s, 648.7/s, and 148.1/s. The affinity penalty therefore removes most of the movement introduced by load-only placement, but it does not force a task to remain on an overloaded CPU.
+
+Sleeping workloads expose a different trade-off. On four vCPUs, Linux's wakeup p99 is 249 $\mu$s, compared with 443 $\mu$s for load-only and 371 $\mu$s for affinity. The custom policies pay additional latency for BPF dispatch and placement activity in this short VM experiment. CPU-bound fairness remains high: Jain's index is approximately 1.0 for Linux and load-only and 0.99 for affinity at four vCPUs. The pinned tests passed for all tested topologies, confirming that hard masks were respected.
+
+\subsection{Weighted scheduling and reproducibility}
+The one-vCPU weighted test uses four equal CPU workers while increasing the nice value of alternating workers. It records per-worker work and CPU time under all three policies, allowing priority response to be inspected separately from equal-weight Jain fairness. Raw JSONL results, build instructions, and benchmark commands are available in the project repository~\cite{repo}. The final report's required Zoom demonstration link is: \textbf{[INSERT ACCESSIBLE ZOOM LINK BEFORE SUBMISSION]}.
+
+The key experiment is reproducible after booting the requested VM topology by running \texttt{make} and \texttt{make test}, followed by \texttt{bench/run.py} with \texttt{--cpus N}, \texttt{--reps 5}, \texttt{--seconds 3}, workloads \texttt{cpu sleep mixed memory}, and ratios \texttt{1 2 4}. The same command is run with $N=1$, $2$, and $4$; the repository contains the resulting JSONL files and separate \texttt{--pinned} and weighted-priority runs.
+
+\section{Discussion and Limitations}
+The results support a narrow conclusion: soft affinity is effective at reducing worker migrations, but migration reduction alone does not guarantee lower latency or higher throughput. Load-only placement can distribute continuously runnable work and can win memory throughput at four vCPUs. Affinity can preserve locality and avoid repeated movement, and it is competitive on CPU and mixed workloads, but a conservative preference can leave some capacity underused or delay a wakeup.
+
+Several limitations constrain interpretation. First, the scheduler is EEVDF-inspired rather than a complete reimplementation of Linux EEVDF. Second, the benchmark's work unit is a software counter; hardware cache misses, memory bandwidth, energy, and instructions are not measured. Third, the ARM64 VM does not expose NUMA, SMT, or heterogeneous-core effects, and host scheduling can add noise. Fourth, the evaluation uses five repetitions and short fixed intervals; confidence intervals and longer runs would strengthen statistical claims. Finally, the affinity penalty is fixed at one. A parameter sweep and explicit work stealing would test whether better load recovery is possible without losing locality.
+
+\section{Conclusion}
+We built and evaluated an affinity-aware EEVDF-inspired \schedext{} scheduler. The implementation combines per-CPU virtual-deadline queues, weighted eligibility, bounded migration translation, and soft previous-CPU preference. Across 1-, 2-, and 4-vCPU experiments, affinity consistently reduced worker movement compared with load-only placement while staying near baseline throughput. The measurements also show why scheduler evaluation must include latency, fairness, and worker-scoped migrations: the policy that completes the most total software work is not always the policy that gives the most balanced or responsive behavior. The resulting code and raw measurements provide a reproducible basis for further threshold and hardware-counter experiments.
+
+\begin{thebibliography}{9}
+\small
+\bibitem{schedext}
+Linux Kernel Documentation, ``Extensible Scheduler Class (sched\_ext),''
+\url{https://docs.kernel.org/scheduler/sched-ext.html}.
+
+\bibitem{eevdf}
+Linux Kernel Documentation, ``Earliest Eligible Virtual Deadline First (EEVDF),''
+\url{https://docs.kernel.org/scheduler/sched-eevdf.html}.
+
+\bibitem{repo}
+M. Mohit, ``Affinity-EEVDF-Scheduler,'' implementation and raw results,
+\url{https://github.com/mohit-cell/Affinity-EEVDF-Scheduler/tree/mohit-dev}.
+\end{thebibliography}
+
+\end{document}
