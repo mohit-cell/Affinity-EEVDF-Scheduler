@@ -98,7 +98,7 @@ Figure~\ref{fig:migrations} summarizes the clearest policy effect. On two vCPUs,
 Sleeping workloads expose a different trade-off. On four vCPUs, Linux's wakeup p99 is 249 $\mu$s, compared with 443 $\mu$s for load-only and 371 $\mu$s for affinity. The custom policies pay additional latency for BPF dispatch and placement activity in this short VM experiment. CPU-bound fairness remains high: Jain's index is approximately 1.0 for Linux and load-only and 0.99 for affinity at four vCPUs. The pinned tests passed for all tested topologies, confirming that hard masks were respected.
 
 \subsection{Weighted scheduling and reproducibility}
-The one-vCPU weighted test uses four equal CPU workers while increasing the nice value of alternating workers. It records per-worker work and CPU time under all three policies, allowing priority response to be inspected separately from equal-weight Jain fairness. Raw JSONL results, build instructions, and benchmark commands are available in the project repository~\cite{repo}. The final report's required Zoom demonstration link is: \textbf{[INSERT ACCESSIBLE ZOOM LINK BEFORE SUBMISSION]}.
+The one-vCPU weighted test uses four equal CPU workers while increasing the nice value of alternating workers. It records per-worker work and CPU time under all three policies, allowing priority response to be inspected separately from equal-weight Jain fairness. Raw JSONL results, build instructions, and benchmark commands are available in the project repository~\cite{repo}. The required demonstration recording is available at \href{https://stonybrook.zoom.us/rec/share/61nP_lZkssp82WG4fVUl32s_hBqWtOdEF_k0N80TzEKJBdYH7FQya2fdyMCTCtN8.8tZ8nawqrmCm4zhR?from=hub}{the Zoom recording}; access passcode: \texttt{7XB\&eN\string^k}.
 
 The key experiment is reproducible after booting the requested VM topology by running \texttt{make} and \texttt{make test}, followed by \texttt{bench/run.py} with \texttt{--cpus N}, \texttt{--reps 5}, \texttt{--seconds 3}, workloads \texttt{cpu sleep mixed memory}, and ratios \texttt{1 2 4}. The same command is run with $N=1$, $2$, and $4$; the repository contains the resulting JSONL files and separate \texttt{--pinned} and weighted-priority runs.
 
@@ -122,7 +122,7 @@ Linux Kernel Documentation, ``Earliest Eligible Virtual Deadline First (EEVDF),'
 
 \bibitem{repo}
 M. Mohit, ``Affinity-EEVDF-Scheduler,'' implementation and raw results,
-\url{https://github.com/mohit-cell/Affinity-EEVDF-Scheduler/tree/mohit-dev}.
+\url{https://github.com/mohit-cell/Affinity-EEVDF-Scheduler/tree/main}.
 \end{thebibliography}
 
 \end{document}
